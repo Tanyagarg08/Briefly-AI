@@ -1,14 +1,19 @@
 from __future__ import annotations
 
 import io
+import ipaddress
 import logging
 import math
 import os
 import re
+import socket
 from collections import Counter
+from html.parser import HTMLParser
 from typing import Literal
+from urllib.parse import urlparse
 
 import PyPDF2
+import requests
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +130,12 @@ def extractive_summarize(
     return " ".join(selected)
 
 
-def _build_gemini_prompt(text: str, length: SummaryLength, fmt: SummaryFormat) -> str:
+def _build_gemini_prompt(
+    text: str,
+    length: SummaryLength,
+    fmt: SummaryFormat,
+    focus: str = "",
+) -> str:
     length_guide = {
         "short": "Keep it very concise (2-3 sentences, or 3 brief bullet points).",
         "medium": "Keep it balanced (1 focused paragraph of 4-5 sentences, or 4-5 bullet points).",
@@ -141,13 +151,20 @@ def _build_gemini_prompt(text: str, length: SummaryLength, fmt: SummaryFormat) -
         ),
     }[fmt]
 
+    focus_line = (
+        f"Special focus requested by user: {focus.strip()}\n"
+        if focus and focus.strip()
+        else ""
+    )
+
     return (
         "You are Briefly AI, an accurate document and text summarization assistant.\n"
         "Summarize the provided source text faithfully. Preserve exact numbers, currency values, "
         "percentages, dates, named entities, risks, and conclusions. Do not invent facts or add "
         "introductory filler like 'Here is a summary:'.\n\n"
         f"Length requirement: {length_guide}\n"
-        f"Format requirement: {format_guide}\n\n"
+        f"Format requirement: {format_guide}\n"
+        f"{focus_line}\n"
         "Source text:\n"
         f"{text}"
     )
@@ -157,6 +174,7 @@ def summarize_text(
     text: str,
     length: SummaryLength = "medium",
     fmt: SummaryFormat = "paragraph",
+    focus: str = "",
 ) -> tuple[str, str]:
     """Return (summary, engine_used). Uses Gemini if GEMINI_API_KEY is set, else extractive fallback."""
     cleaned = text.strip()
@@ -169,8 +187,8 @@ def summarize_text(
             from google import genai
 
             client = genai.Client(api_key=api_key)
-            model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
-            prompt = _build_gemini_prompt(cleaned, length, fmt)
+            model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+            prompt = _build_gemini_prompt(cleaned, length, fmt, focus=focus)
             response = client.models.generate_content(
                 model=model_name,
                 contents=prompt,
@@ -202,6 +220,7 @@ def _summarize_pdf_with_gemini(
     file_bytes: bytes,
     length: SummaryLength,
     fmt: SummaryFormat,
+    focus: str = "",
 ) -> str | None:
     """Use Gemini multimodal PDF input as a fallback for scanned/image-only PDFs."""
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -213,11 +232,12 @@ def _summarize_pdf_with_gemini(
         from google.genai import types
 
         client = genai.Client(api_key=api_key)
-        model_name = os.getenv("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+        model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
         prompt = _build_gemini_prompt(
             "[See attached PDF document]",
             length,
             fmt,
+            focus=focus,
         )
         response = client.models.generate_content(
             model=model_name,
@@ -237,21 +257,27 @@ def summarize_pdf(
     file_bytes: bytes,
     length: SummaryLength = "medium",
     fmt: SummaryFormat = "paragraph",
-) -> tuple[str, str, int, int]:
-    """Extract PDF text and summarize it, with Gemini multimodal fallback for scanned PDFs."""
+    focus: str = "",
+) -> tuple[str, str, int, int, str]:
+    """Extract PDF text and summarize it, returning (summary, engine, words, pages, extracted_text)."""
     try:
         extracted_text, page_count = extract_text_from_pdf(file_bytes)
-        summary, engine = summarize_text(extracted_text, length=length, fmt=fmt)
-        return summary, engine, len(extracted_text.split()), page_count
+        summary, engine = summarize_text(
+            extracted_text,
+            length=length,
+            fmt=fmt,
+            focus=focus,
+        )
+        return summary, engine, len(extracted_text.split()), page_count, extracted_text
     except ValueError as exc:
         if "No selectable text was found" in str(exc):
             try:
                 page_count = len(PyPDF2.PdfReader(io.BytesIO(file_bytes)).pages)
             except Exception:
                 page_count = 0
-            generated = _summarize_pdf_with_gemini(file_bytes, length, fmt)
+            generated = _summarize_pdf_with_gemini(file_bytes, length, fmt, focus=focus)
             if generated:
-                return generated, "gemini", 0, page_count
+                return generated, "gemini", 0, page_count, ""
         raise
 
 
@@ -279,3 +305,154 @@ def extract_text_from_pdf(file_bytes: bytes) -> tuple[str, int]:
         )
 
     return combined, len(pdf_reader.pages)
+
+
+class _ArticleHTMLParser(HTMLParser):
+    """Lightweight HTML-to-text parser that skips navigation, scripts, and styles."""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "nav", "footer", "header", "aside"})
+    _BLOCK_TAGS = frozenset({"p", "h1", "h2", "h3", "h4", "li", "blockquote", "article", "section", "div", "br"})
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.text_parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if lower in self._SKIP_TAGS:
+            self._skip_depth += 1
+        elif lower == "title":
+            self._in_title = True
+        elif lower in self._BLOCK_TAGS and self._skip_depth == 0:
+            self.text_parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+        elif lower == "title":
+            self._in_title = False
+        elif lower in self._BLOCK_TAGS and self._skip_depth == 0:
+            self.text_parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+        elif self._skip_depth == 0:
+            self.text_parts.append(data)
+
+
+def _validate_public_url(raw_url: str) -> str:
+    parsed = urlparse(raw_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("Please enter a valid http:// or https:// URL.")
+
+    try:
+        addr_infos = socket.getaddrinfo(parsed.hostname, None)
+    except socket.gaierror as exc:
+        raise ValueError("Could not resolve the website hostname.") from exc
+
+    for info in addr_infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+            raise ValueError("Private or local network URLs are not allowed.")
+
+    return parsed.geturl()
+
+
+def fetch_url_text(url: str) -> tuple[str, str]:
+    """Fetch a public webpage and return (extracted_text, page_title)."""
+    safe_url = _validate_public_url(url)
+    try:
+        resp = requests.get(
+            safe_url,
+            timeout=10,
+            headers={"User-Agent": "BrieflyAI/1.0 (+https://briefly-ai-sigma.vercel.app)"},
+            stream=True,
+        )
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        raise ValueError(f"Could not fetch URL: {exc}") from exc
+
+    content_type = resp.headers.get("Content-Type", "").lower()
+    if content_type and "text/html" not in content_type and "text/plain" not in content_type:
+        raise ValueError("URL must point to an HTML webpage or plain-text article.")
+
+    chunks: list[bytes] = []
+    total_bytes = 0
+    for chunk in resp.iter_content(chunk_size=16384):
+        total_bytes += len(chunk)
+        if total_bytes > 2 * 1024 * 1024:
+            break
+        chunks.append(chunk)
+
+    html = b"".join(chunks).decode(resp.encoding or "utf-8", errors="replace")
+    if "text/plain" in content_type:
+        cleaned = re.sub(r"\s+", " ", html).strip()
+        if not cleaned:
+            raise ValueError("No readable text found at that URL.")
+        return cleaned, safe_url
+
+    parser = _ArticleHTMLParser()
+    parser.feed(html)
+    title = re.sub(r"\s+", " ", "".join(parser.title_parts)).strip() or safe_url
+    raw_text = "".join(parser.text_parts)
+    lines = [re.sub(r"\s+", " ", line).strip() for line in raw_text.splitlines()]
+    meaningful = [line for line in lines if len(line.split()) >= 4]
+    extracted = "\n\n".join(meaningful).strip()
+    if not extracted:
+        raise ValueError("No readable article text could be extracted from that URL.")
+
+    return extracted[:30000], title
+
+
+def answer_question(context: str, question: str) -> tuple[str, str]:
+    """Answer a follow-up question grounded in the provided document/summary context."""
+    cleaned_context = context.strip()
+    cleaned_question = question.strip()
+    if not cleaned_context:
+        raise ValueError("No document context is available to answer questions.")
+    if not cleaned_question:
+        raise ValueError("Please enter a question.")
+
+    api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if api_key:
+        try:
+            from google import genai
+
+            client = genai.Client(api_key=api_key)
+            model_name = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite").strip() or "gemini-3.5-flash-lite"
+            prompt = (
+                "You are Briefly AI. Answer the user's question concisely and accurately using ONLY "
+                "the provided context. If the context does not contain the answer, say so clearly.\n\n"
+                f"Context:\n{cleaned_context[:30000]}\n\n"
+                f"Question: {cleaned_question}"
+            )
+            response = client.models.generate_content(model=model_name, contents=prompt)
+            generated = (response.text or "").strip()
+            if generated:
+                return generated, "gemini"
+        except Exception as exc:
+            logger.warning("Gemini Q&A failed, falling back to extractive: %s", exc)
+
+    # Keyword-overlap fallback when Gemini is unavailable.
+    q_terms = {
+        t for t in re.findall(r"[a-zA-Z0-9]+", cleaned_question.lower())
+        if t not in _STOPWORDS and len(t) > 2
+    }
+    sentences = split_sentences(cleaned_context)
+    if not sentences:
+        return "No relevant details found in the document.", "extractive-fallback"
+
+    ranked = sorted(
+        sentences,
+        key=lambda s: sum(1 for t in q_terms if t in s.lower()),
+        reverse=True,
+    )
+    best = [s for s in ranked[:2] if any(t in s.lower() for t in q_terms)]
+    if not best:
+        return "The provided context does not appear to mention that directly.", "extractive-fallback"
+    return " ".join(best), "extractive-fallback"
