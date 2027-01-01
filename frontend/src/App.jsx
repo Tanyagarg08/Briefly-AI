@@ -6,6 +6,9 @@ import toast, { Toaster } from "react-hot-toast";
 const API_BASE_URL =
   import.meta.env.VITE_API_URL || "https://briefly-ai-backend-doas.onrender.com";
 
+const HISTORY_STORAGE_KEY = "briefly_ai_history_v1";
+const MAX_HISTORY_ITEMS = 8;
+
 const LENGTH_OPTIONS = [
   { id: "short", label: "Short" },
   { id: "medium", label: "Medium" },
@@ -18,19 +21,50 @@ const FORMAT_OPTIONS = [
   { id: "takeaways", label: "Takeaways" },
 ];
 
+function buildHistoryEntry(entry) {
+  return {
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    createdAt: new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    }),
+    ...entry,
+  };
+}
+
+function loadInitialHistory() {
+  try {
+    const raw = localStorage.getItem(HISTORY_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 function App() {
+  const [inputMode, setInputMode] = useState("text"); // "text" | "url"
   const [text, setText] = useState("");
+  const [urlInput, setUrlInput] = useState("");
+  const [focus, setFocus] = useState("");
   const [summary, setSummary] = useState("");
+  const [qaContext, setQaContext] = useState("");
+  const [question, setQuestion] = useState("");
+  const [qaItems, setQaItems] = useState([]);
+  const [asking, setAsking] = useState(false);
+
   const [loading, setLoading] = useState(false);
   const [slowLoading, setSlowLoading] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [uploadedFile, setUploadedFile] = useState(null);
   const [fileName, setFileName] = useState("");
-  const [pdfWordCount, setPdfWordCount] = useState(0);
+  const [sourceWordCount, setSourceWordCount] = useState(0);
   const [pageCount, setPageCount] = useState(0);
   const [summaryEngine, setSummaryEngine] = useState("");
   const [length, setLength] = useState("medium");
   const [format, setFormat] = useState("paragraph");
+  const [history, setHistory] = useState(loadInitialHistory);
 
   useEffect(() => {
     if (!loading) return;
@@ -38,8 +72,26 @@ function App() {
     return () => clearTimeout(timer);
   }, [loading]);
 
-  const typedWords = text.trim() ? text.trim().split(/\s+/).length : 0;
-  const originalWords = typedWords > 0 ? typedWords : pdfWordCount;
+  const persistHistory = (items) => {
+    setHistory(items);
+    try {
+      localStorage.setItem(HISTORY_STORAGE_KEY, JSON.stringify(items));
+    } catch {
+      // Ignore storage quota errors
+    }
+  };
+
+  const addHistoryEntry = (entry) => {
+    const next = [buildHistoryEntry(entry), ...history].slice(
+      0,
+      MAX_HISTORY_ITEMS
+    );
+    persistHistory(next);
+  };
+
+  const typedWords =
+    inputMode === "text" && text.trim() ? text.trim().split(/\s+/).length : 0;
+  const originalWords = typedWords > 0 ? typedWords : sourceWordCount;
 
   const summaryWords = summary.trim()
     ? summary.trim().split(/\s+/).length
@@ -72,25 +124,35 @@ function App() {
 
   const handleClear = () => {
     setText("");
+    setUrlInput("");
+    setFocus("");
     setSummary("");
+    setQaContext("");
+    setQuestion("");
+    setQaItems([]);
     setUploadedFile(null);
     setFileName("");
-    setPdfWordCount(0);
+    setSourceWordCount(0);
     setPageCount(0);
     setSummaryEngine("");
   };
 
   const handleTextChange = (e) => {
     setText(e.target.value);
-    if (uploadedFile || pdfWordCount > 0) {
+    if (uploadedFile || sourceWordCount > 0) {
       setUploadedFile(null);
-      setPdfWordCount(0);
+      setSourceWordCount(0);
       setPageCount(0);
       setFileName("");
     }
   };
 
   const handleSummarize = async () => {
+    if (inputMode === "url") {
+      await handleSummarizeUrl();
+      return;
+    }
+
     if (!text.trim()) {
       toast.error("Please enter some text");
       return;
@@ -99,20 +161,98 @@ function App() {
     try {
       setLoading(true);
       setSummary("");
+      setQaItems([]);
       setSummaryEngine("");
 
       const response = await axios.post(`${API_BASE_URL}/summarize`, {
         text,
         length,
         format,
+        focus,
       });
 
-      setSummary(response.data.summary);
-      setSummaryEngine(response.data.engine || "");
+      const generated = response.data.summary;
+      const engine = response.data.engine || "";
+      const origWords = response.data.original_words || typedWords;
+
+      setSummary(generated);
+      setQaContext(text);
+      setSummaryEngine(engine);
+
+      addHistoryEntry({
+        title: text.trim().slice(0, 60) + (text.trim().length > 60 ? "..." : ""),
+        sourceType: "Text",
+        length,
+        format,
+        focus,
+        summary: generated,
+        qaContext: text,
+        engine,
+        originalWords: origWords,
+        summaryWords: response.data.summary_words || 0,
+      });
+
       toast.success("Summary generated");
     } catch (error) {
       const detail = error?.response?.data?.detail;
       toast.error(detail || "Failed to generate summary");
+    } finally {
+      setLoading(false);
+      setSlowLoading(false);
+    }
+  };
+
+  const handleSummarizeUrl = async () => {
+    if (!urlInput.trim()) {
+      toast.error("Please enter a webpage URL");
+      return;
+    }
+
+    try {
+      setLoading(true);
+      setSummary("");
+      setQaItems([]);
+      setSummaryEngine("");
+      setUploadedFile(null);
+      setFileName("");
+      setPageCount(0);
+      setSourceWordCount(0);
+
+      const response = await axios.post(`${API_BASE_URL}/summarize-url`, {
+        url: urlInput.trim(),
+        length,
+        format,
+        focus,
+      });
+
+      const generated = response.data.summary;
+      const engine = response.data.engine || "";
+      const origWords = response.data.original_words || 0;
+      const contextText = response.data.source_text || generated;
+      const pageTitle = response.data.title || urlInput.trim();
+
+      setSummary(generated);
+      setQaContext(contextText);
+      setSourceWordCount(origWords);
+      setSummaryEngine(engine);
+
+      addHistoryEntry({
+        title: pageTitle,
+        sourceType: "URL",
+        length,
+        format,
+        focus,
+        summary: generated,
+        qaContext: contextText,
+        engine,
+        originalWords: origWords,
+        summaryWords: response.data.summary_words || 0,
+      });
+
+      toast.success("Webpage summarized");
+    } catch (error) {
+      const detail = error?.response?.data?.detail;
+      toast.error(detail || "Failed to summarize URL");
     } finally {
       setLoading(false);
       setSlowLoading(false);
@@ -132,18 +272,21 @@ function App() {
 
     setUploadedFile(file);
     setFileName(file.name);
+    setInputMode("text");
     setText("");
-    setPdfWordCount(0);
+    setSourceWordCount(0);
     setPageCount(0);
 
     const formData = new FormData();
     formData.append("file", file);
     formData.append("length", length);
     formData.append("format", format);
+    formData.append("focus", focus);
 
     try {
       setLoading(true);
       setSummary("");
+      setQaItems([]);
       setSummaryEngine("");
 
       const response = await axios.post(`${API_BASE_URL}/upload-pdf`, formData, {
@@ -152,10 +295,31 @@ function App() {
         },
       });
 
-      setSummary(response.data.summary);
-      setPdfWordCount(response.data.original_words || 0);
-      setPageCount(response.data.page_count || 0);
-      setSummaryEngine(response.data.engine || "");
+      const generated = response.data.summary;
+      const engine = response.data.engine || "";
+      const origWords = response.data.original_words || 0;
+      const pages = response.data.page_count || 0;
+      const contextText = response.data.source_text || generated;
+
+      setSummary(generated);
+      setQaContext(contextText);
+      setSourceWordCount(origWords);
+      setPageCount(pages);
+      setSummaryEngine(engine);
+
+      addHistoryEntry({
+        title: file.name,
+        sourceType: "PDF",
+        length,
+        format,
+        focus,
+        summary: generated,
+        qaContext: contextText,
+        engine,
+        originalWords: origWords,
+        summaryWords: response.data.summary_words || 0,
+      });
+
       toast.success("PDF summarized");
     } catch (error) {
       const detail = error?.response?.data?.detail;
@@ -184,9 +348,52 @@ function App() {
     if (loading) return;
     if (uploadedFile) {
       await summarizePdfFile(uploadedFile);
+    } else if (inputMode === "url" && urlInput.trim()) {
+      await handleSummarizeUrl();
     } else if (text.trim()) {
       await handleSummarize();
     }
+  };
+
+  const handleAskQuestion = async (e) => {
+    e.preventDefault();
+    if (!question.trim() || !qaContext.trim() || asking) return;
+
+    const currentQuestion = question.trim();
+    try {
+      setAsking(true);
+      const response = await axios.post(`${API_BASE_URL}/ask`, {
+        context: qaContext,
+        question: currentQuestion,
+      });
+
+      setQaItems((prev) => [
+        ...prev,
+        {
+          question: currentQuestion,
+          answer: response.data.answer,
+          engine: response.data.engine || "",
+        },
+      ]);
+      setQuestion("");
+    } catch (error) {
+      const detail = error?.response?.data?.detail;
+      toast.error(detail || "Could not answer question");
+    } finally {
+      setAsking(false);
+    }
+  };
+
+  const restoreHistoryItem = (item) => {
+    setSummary(item.summary);
+    setQaContext(item.qaContext || item.summary);
+    setQaItems([]);
+    setSummaryEngine(item.engine || "");
+    setLength(item.length || "medium");
+    setFormat(item.format || "paragraph");
+    setFocus(item.focus || "");
+    setSourceWordCount(item.originalWords || 0);
+    toast.success("Restored from history");
   };
 
   return (
@@ -211,8 +418,8 @@ function App() {
 
         <div className="hidden md:flex gap-8 text-zinc-400 text-sm">
           <span>Smart Summaries</span>
-          <span>PDF Intelligence</span>
-          <span>Fast Processing</span>
+          <span>PDF &amp; URL Intelligence</span>
+          <span>Follow-Up Q&amp;A</span>
         </div>
       </header>
 
@@ -238,8 +445,8 @@ function App() {
           </h1>
 
           <p className="text-zinc-400 text-lg mt-6 leading-8 max-w-2xl mx-auto">
-            Upload PDFs or paste large text and generate concise, readable
-            summaries instantly with a modern AI-powered workflow.
+            Upload PDFs, paste text, or summarize any webpage URL with custom
+            length, format, and follow-up Q&amp;A.
           </p>
         </motion.div>
 
@@ -265,7 +472,7 @@ function App() {
             <div>
               <h2 className="text-3xl font-semibold">Generate Summary</h2>
               <p className="text-zinc-400 mt-2">
-                Paste text or drag &amp; drop a PDF (up to 10 MB) to begin.
+                Paste text, enter a URL, or drag &amp; drop a PDF (up to 10 MB).
               </p>
             </div>
 
@@ -289,7 +496,7 @@ function App() {
           </div>
 
           {/* SUMMARY CONTROLS */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
             <div className="bg-zinc-950/80 border border-zinc-800 rounded-2xl p-3">
               <p className="text-xs uppercase tracking-wider text-zinc-400 mb-2 px-1">
                 Summary Length
@@ -337,13 +544,71 @@ function App() {
             </div>
           </div>
 
-          {/* TEXTAREA */}
-          <textarea
-            value={text}
-            onChange={handleTextChange}
-            placeholder="Paste your article, report, research paper, or document text here..."
-            className="w-full h-64 bg-zinc-950 border border-zinc-800 rounded-3xl p-6 text-white outline-none resize-none text-[15px] leading-7 focus:border-purple-500 transition"
-          />
+          {/* CUSTOM FOCUS + INPUT MODE */}
+          <div className="flex flex-col md:flex-row gap-3 mb-4">
+            <input
+              type="text"
+              value={focus}
+              disabled={loading}
+              onChange={(e) => setFocus(e.target.value)}
+              placeholder="Optional focus (e.g., key risks, dates, pricing, action items)..."
+              className="flex-1 bg-zinc-950/80 border border-zinc-800 rounded-2xl px-4 py-3 text-sm text-white placeholder-zinc-500 outline-none focus:border-purple-500 transition"
+            />
+
+            <div className="inline-flex bg-zinc-950/80 border border-zinc-800 rounded-2xl p-1">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => setInputMode("text")}
+                className={`px-4 py-2 rounded-xl text-sm font-medium transition ${
+                  inputMode === "text"
+                    ? "bg-zinc-800 text-white"
+                    : "text-zinc-400 hover:text-white"
+                }`}
+              >
+                Paste Text
+              </button>
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => setInputMode("url")}
+                className={`px-4 py-2 rounded-xl text-sm font-medium transition ${
+                  inputMode === "url"
+                    ? "bg-zinc-800 text-white"
+                    : "text-zinc-400 hover:text-white"
+                }`}
+              >
+                Summarize URL
+              </button>
+            </div>
+          </div>
+
+          {/* INPUT AREA */}
+          {inputMode === "text" ? (
+            <textarea
+              value={text}
+              onChange={handleTextChange}
+              placeholder="Paste your article, report, research paper, or document text here..."
+              className="w-full h-64 bg-zinc-950 border border-zinc-800 rounded-3xl p-6 text-white outline-none resize-none text-[15px] leading-7 focus:border-purple-500 transition"
+            />
+          ) : (
+            <div className="bg-zinc-950 border border-zinc-800 rounded-3xl p-6">
+              <label className="block text-sm text-zinc-400 mb-2">
+                Webpage or Article URL
+              </label>
+              <input
+                type="url"
+                value={urlInput}
+                disabled={loading}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="https://example.com/article"
+                className="w-full bg-zinc-900 border border-zinc-800 rounded-2xl px-4 py-3.5 text-white placeholder-zinc-500 outline-none focus:border-purple-500 transition"
+              />
+              <p className="text-xs text-zinc-500 mt-3">
+                Fetches public article or webpage text and summarizes it directly.
+              </p>
+            </div>
+          )}
 
           {/* BUTTONS */}
           <div className="flex flex-col md:flex-row gap-4 mt-6">
@@ -354,7 +619,11 @@ function App() {
               onClick={handleSummarize}
               className="flex-1 bg-gradient-to-r from-purple-500 to-blue-500 text-white py-4 rounded-2xl font-semibold transition duration-300 shadow-lg shadow-purple-500/20 disabled:opacity-60 disabled:cursor-not-allowed"
             >
-              {loading ? "Summarizing..." : "Generate Summary"}
+              {loading
+                ? "Summarizing..."
+                : inputMode === "url"
+                  ? "Summarize URL"
+                  : "Generate Summary"}
             </motion.button>
 
             <motion.label
@@ -376,7 +645,7 @@ function App() {
               />
             </motion.label>
 
-            {(text || summary || fileName) && (
+            {(text || urlInput || focus || summary || fileName) && (
               <motion.button
                 type="button"
                 whileHover={loading ? {} : { scale: 1.02 }}
@@ -485,13 +754,99 @@ function App() {
                   {summary}
                 </p>
               </div>
+
+              {/* FOLLOW-UP Q&A */}
+              {qaContext && (
+                <div className="border-t border-zinc-800 mt-6 pt-6">
+                  <p className="text-sm font-medium text-zinc-300 mb-3">
+                    Ask a follow-up question
+                  </p>
+                  <form onSubmit={handleAskQuestion} className="flex gap-3">
+                    <input
+                      type="text"
+                      value={question}
+                      disabled={asking}
+                      onChange={(e) => setQuestion(e.target.value)}
+                      placeholder="e.g., What are the main risks or deadlines?"
+                      className="flex-1 bg-zinc-900 border border-zinc-800 rounded-2xl px-4 py-3 text-sm text-white placeholder-zinc-500 outline-none focus:border-purple-500 transition"
+                    />
+                    <button
+                      type="submit"
+                      disabled={asking || !question.trim()}
+                      className="bg-purple-600 hover:bg-purple-500 text-white px-5 py-3 rounded-2xl text-sm font-medium transition disabled:opacity-50"
+                    >
+                      {asking ? "Asking..." : "Ask"}
+                    </button>
+                  </form>
+
+                  {qaItems.length > 0 && (
+                    <div className="mt-4 space-y-3">
+                      {qaItems.map((item, idx) => (
+                        <div
+                          key={idx}
+                          className="bg-zinc-900/70 border border-zinc-800 rounded-2xl p-4"
+                        >
+                          <p className="text-xs text-purple-300 font-medium mb-1">
+                            Q: {item.question}
+                          </p>
+                          <p className="text-sm text-zinc-200 leading-6 whitespace-pre-line">
+                            {item.answer}
+                          </p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </motion.div>
           )}
         </motion.div>
+
+        {/* RECENT HISTORY */}
+        {history.length > 0 && (
+          <div className="w-full max-w-4xl mt-8 bg-white/5 backdrop-blur-xl border border-zinc-800 rounded-3xl p-6">
+            <div className="flex items-center justify-between mb-4">
+              <h3 className="text-lg font-semibold">Recent Summaries</h3>
+              <button
+                type="button"
+                onClick={() => persistHistory([])}
+                className="text-xs text-zinc-400 hover:text-white transition"
+              >
+                Clear History
+              </button>
+            </div>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              {history.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => restoreHistoryItem(item)}
+                  className="text-left bg-zinc-950/80 hover:bg-zinc-900 border border-zinc-800 rounded-2xl p-4 transition"
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <span className="text-xs px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300">
+                      {item.sourceType}
+                    </span>
+                    <span className="text-xs text-zinc-500">
+                      {item.createdAt}
+                    </span>
+                  </div>
+                  <p className="text-sm font-medium text-white truncate">
+                    {item.title}
+                  </p>
+                  <p className="text-xs text-zinc-400 mt-1">
+                    {item.length} &bull; {item.format} &bull;{" "}
+                    {item.summaryWords} words
+                  </p>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
       </main>
 
       <footer className="relative z-10 text-center py-6 text-xs text-zinc-500 border-t border-purple-500/10">
-        Briefly AI &bull; Smart Text &amp; PDF Summarization
+        Briefly AI &bull; Smart Text, PDF &amp; URL Summarization
       </footer>
     </div>
   );
