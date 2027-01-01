@@ -1,13 +1,26 @@
-from fastapi import FastAPI, UploadFile, File
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-import PyPDF2
-import io
+try:
+    from services.summarizer import (
+        SummaryFormat,
+        SummaryLength,
+        summarize_pdf,
+        summarize_text,
+    )
+except ImportError:
+    from backend.services.summarizer import (
+        SummaryFormat,
+        SummaryLength,
+        summarize_pdf,
+        summarize_text,
+    )
 
-app = FastAPI()
+MAX_PDF_BYTES = 10 * 1024 * 1024  # 10 MB
 
-# CORS
+app = FastAPI(title="Briefly AI Backend")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -16,71 +29,67 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Request Model
-class TextRequest(BaseModel):
-    text: str
 
-# Home Route
+class TextRequest(BaseModel):
+    text: str = Field(..., min_length=1)
+    length: SummaryLength = "medium"
+    format: SummaryFormat = "paragraph"
+
+
 @app.get("/")
 def home():
-    return {
-        "message": "DocuMind AI Backend Running"
-    }
+    return {"message": "Briefly AI Backend Running"}
 
-# Text Summarization Route
+
 @app.post("/summarize")
 def summarize(data: TextRequest):
-
-    text = data.text
-
-    text = text.replace("\n", " ")
-
-    sentences = text.split(".")
-
-    sentences = [s.strip() for s in sentences if s.strip()]
-
-    if len(sentences) > 5:
-        summary_sentences = [
-            sentences[0],
-            sentences[len(sentences)//2],
-            sentences[-1]
-        ]
-    else:
-        summary_sentences = sentences[:2]
-
-    summary = ". ".join(summary_sentences)
+    try:
+        summary, engine = summarize_text(
+            data.text,
+            length=data.length,
+            fmt=data.format,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return {
-        "summary": summary + "."
+        "summary": summary,
+        "engine": engine,
+        "original_words": len(data.text.split()),
+        "summary_words": len(summary.split()),
     }
 
-# PDF Upload Route
+
 @app.post("/upload-pdf")
-async def upload_pdf(file: UploadFile = File(...)):
+async def upload_pdf(
+    file: UploadFile = File(...),
+    length: SummaryLength = Form("medium"),
+    format: SummaryFormat = Form("paragraph"),
+):
+    if file.content_type and file.content_type != "application/pdf" and not (
+        file.filename and file.filename.lower().endswith(".pdf")
+    ):
+        raise HTTPException(status_code=400, detail="Please upload a valid PDF file.")
 
-    pdf_reader = PyPDF2.PdfReader(io.BytesIO(await file.read()))
+    file_bytes = await file.read()
+    if not file_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded PDF file is empty.")
+    if len(file_bytes) > MAX_PDF_BYTES:
+        raise HTTPException(status_code=400, detail="PDF file exceeds the 10 MB limit.")
 
-    extracted_text = ""
-
-    for page in pdf_reader.pages:
-        extracted_text += page.extract_text()
-
-    # Simple summary logic
-    sentences = extracted_text.split(".")
-
-    sentences = [s.strip() for s in sentences if s.strip()]
-
-    if len(sentences) > 5:
-        summary_sentences = [
-            sentences[0],
-            sentences[len(sentences)//2],
-            sentences[-1]
-        ]
-    else:
-        summary_sentences = sentences[:2]
-
-    summary = ". ".join(summary_sentences)
+    try:
+        summary, engine, original_words, page_count = summarize_pdf(
+            file_bytes,
+            length=length,
+            fmt=format,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return {
-        "summary": summary + "."
+        "summary": summary,
+        "engine": engine,
+        "original_words": original_words,
+        "summary_words": len(summary.split()),
+        "page_count": page_count,
     }
